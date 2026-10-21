@@ -19,3 +19,6 @@ env/
 Thumbs.db
 .vscode/
 .idea/
+
+# Never committed — holds files pending the owner's review before deletion
+_to_delete/

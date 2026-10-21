@@ -44,6 +44,13 @@ and a coin that moves 65%.
   yields down. Yahoo's indices track FRED to well under a basis point (level
   correlation 0.999, mean difference under half a bp) and carry sessions FRED
   has not published, so they are the basis for levels, changes and flags alike.
+- **A FRED outage no longer blanks the card.** The 5Y, 10Y and 30Y come from
+  Yahoo and do not need FRED at all, so they keep rendering when it is down;
+  only the 2Y (whose estimate is anchored on FRED) and the settled reference
+  drop out, and the card says which of *maintenance*, *rate-limited*,
+  *rejected key*, *unreachable* or *no key* actually happened. FRED serves its
+  maintenance page with HTTP 200, so the content type rather than the status
+  code is what identifies it.
 - **The 2Y yield is an estimate.** Yahoo publishes no live 2Y index, and
   `2YY=F` is too thinly quoted to use (one 15-minute bar in five days, 14–20 bps
   off the official yield, and a correlation of daily *changes* against it of

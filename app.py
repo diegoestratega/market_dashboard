@@ -257,27 +257,57 @@ def card(title: str, flagged: bool = False):
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def fetch_fred_series(series_id: str, limit: int = 270):
-    """Returns (series, as_of). Never raises: an expired or mistyped key would
-    otherwise take the whole page down on raise_for_status()."""
+    """Returns (series, as_of, status). Never raises.
+
+    `status` says WHY a fetch failed, because the card used to blame the API
+    key for every failure. During the 2026-10-21 outage FRED served its
+    maintenance page with HTTP 200, so raise_for_status() passed and only the
+    JSON decode failed — indistinguishable, under the old code, from a dead
+    key.
+    """
     if not FRED_API_KEY:
-        return None, None
+        return None, None, "no_key"
     url = "https://api.stlouisfed.org/fred/series/observations"
     params = {"series_id": series_id, "api_key": FRED_API_KEY, "file_type": "json",
               "sort_order": "desc", "limit": limit}
     try:
         r = requests.get(url, params=params, timeout=15)
-        r.raise_for_status()
-        obs = r.json().get("observations", [])
     except Exception:
-        return None, None
-    rows = [(o["date"], o["value"]) for o in obs if o["value"] != "."]
+        return None, None, "unreachable"
+
+    if r.status_code == 429:
+        return None, None, "rate_limited"
+    # A maintenance page arrives as HTML with a 200, so the content type is
+    # the only honest signal that this is not an API response at all.
+    if "json" not in (r.headers.get("content-type") or "").lower():
+        body = r.text[:2000].lower()
+        return None, None, "maintenance" if "maintenance" in body else "unreachable"
+    try:
+        payload = r.json()
+    except Exception:
+        return None, None, "unreachable"
+    if r.status_code != 200:
+        msg = str(payload.get("error_message", "")).lower()
+        return None, None, "bad_key" if "api_key" in msg or "api key" in msg else "unreachable"
+
+    rows = [(o["date"], o["value"]) for o in payload.get("observations", []) if o["value"] != "."]
     rows.reverse()
     if not rows:
-        return None, None
+        return None, None, "empty"
     df = pd.DataFrame(rows, columns=["date", "value"]).astype({"value": float})
     df["date"] = pd.to_datetime(df["date"])
     as_of = df["date"].iloc[-1].strftime("%b %d")
-    return df.set_index("date")["value"], as_of
+    return df.set_index("date")["value"], as_of, "ok"
+
+
+FRED_STATUS_TEXT = {
+    "maintenance": "FRED is under maintenance, so the settled reference and the 2Y are unavailable.",
+    "rate_limited": "FRED is rate-limiting requests, so the settled reference and the 2Y are unavailable.",
+    "bad_key": "FRED rejected the API key, so the settled reference and the 2Y are unavailable.",
+    "unreachable": "FRED could not be reached, so the settled reference and the 2Y are unavailable.",
+    "empty": "FRED returned no observations, so the settled reference and the 2Y are unavailable.",
+    "no_key": "Add FRED_API_KEY in Secrets for the settled reference and the 2Y estimate.",
+}
 
 
 def _clean_history(hist: pd.DataFrame) -> pd.DataFrame:
@@ -1028,57 +1058,60 @@ flagged = {"rates": False, "futures": False, "commodities": False, "agro": False
            "vix": False, "dxy": False, "credit": False, "crypto": False}
 
 # --- Rates ---
-# Live quotes first: the whole card, including the 52-week test and the change
-# columns, is built on them. FRED stays as the settled reference and supplies
-# the 2Y anchor, but it publishes a business day or more in arrears, so a
-# level flag computed on it described a yield that had since moved.
+# Live quotes first and unconditionally: the 5Y, 10Y and 30Y come from Yahoo
+# and do not need FRED at all. FRED supplies the settled reference and the 2Y
+# anchor only, so when it is down those three tenors must still render — the
+# card used to refuse to draw anything without a 2Y, which took three working
+# yields off the page during a FRED outage.
 live_yield, yahoo_yield_daily = {}, {}
 for tenor, tk in LIVE_YIELD_TICKERS.items():
     val, ts = fetch_intraday_quote(tk)
     live_yield[tenor] = {"value": val, "ts": ts}
     yahoo_yield_daily[tenor], _ = fetch_yf_history(tk)
 
-if FRED_API_KEY:
-    y2_settled, as_of_2 = fetch_fred_series("DGS2")
-    y5_settled, as_of_5 = fetch_fred_series("DGS5")
-    y10_settled, as_of_10 = fetch_fred_series("DGS10")
-    y30_settled, as_of_30 = fetch_fred_series("DGS30")
+y2_settled, as_of_2, fred_status = fetch_fred_series("DGS2")
+y5_settled, as_of_5, _ = fetch_fred_series("DGS5")
+y10_settled, as_of_10, _ = fetch_fred_series("DGS10")
+y30_settled, as_of_30, _ = fetch_fred_series("DGS30")
 
-    est_2y = estimate_live_2y(y2_settled, yahoo_yield_daily.get("5Y"),
-                              live_yield["5Y"]["value"])
+Y = {t: live_yield_series(yahoo_yield_daily.get(t), live_yield[t]["value"])
+     for t in ("5Y", "10Y", "30Y")}
+
+# The 2Y is the only tenor that needs FRED, as its estimate is anchored there.
+est_2y = estimate_live_2y(y2_settled, yahoo_yield_daily.get("5Y"), live_yield["5Y"]["value"])
+if est_2y is not None:
     live_yield["2Y"] = {"value": est_2y, "ts": live_yield["5Y"]["ts"], "estimated": True}
+    Y["2Y"] = live_yield_series(carry_forward_2y(y2_settled, yahoo_yield_daily.get("5Y")), est_2y)
 
-    Y = {"2Y": live_yield_series(carry_forward_2y(y2_settled, yahoo_yield_daily.get("5Y")), est_2y),
-         "5Y": live_yield_series(yahoo_yield_daily.get("5Y"), live_yield["5Y"]["value"]),
-         "10Y": live_yield_series(yahoo_yield_daily.get("10Y"), live_yield["10Y"]["value"]),
-         "30Y": live_yield_series(yahoo_yield_daily.get("30Y"), live_yield["30Y"]["value"])}
+Y = {t: v for t, v in Y.items() if v is not None and not v.empty}
 
-    if all(Y.get(t) is not None and not Y[t].empty for t in ("2Y", "10Y", "30Y")):
-        C = {t: bps_changes(v) for t, v in Y.items() if v is not None}
+if Y:
+    C = {t: bps_changes(v) for t, v in Y.items()}
+    settled = {"2Y": (y2_settled, as_of_2), "5Y": (y5_settled, as_of_5),
+               "10Y": (y10_settled, as_of_10), "30Y": (y30_settled, as_of_30)}
+    slope_10s2s = slope_30s10s = trend_10s2s = None
+    if "2Y" in Y and "10Y" in Y:
         slope_10s2s = (Y["10Y"].iloc[-1] - Y["2Y"].iloc[-1]) * 100
+        if len(Y["10Y"]) > 1 and len(Y["2Y"]) > 1:
+            prev = (Y["10Y"].iloc[-2] - Y["2Y"].iloc[-2]) * 100
+            trend_10s2s = "steepening" if slope_10s2s > prev else "flattening"
+    if "10Y" in Y and "30Y" in Y:
         slope_30s10s = (Y["30Y"].iloc[-1] - Y["10Y"].iloc[-1]) * 100
-        prev = ((Y["10Y"].iloc[-2] - Y["2Y"].iloc[-2]) * 100
-                if len(Y["10Y"]) > 1 and len(Y["2Y"]) > 1 else None)
-        trend_10s2s = None if prev is None else (
-            "steepening" if slope_10s2s > prev else "flattening")
-        settled = {"2Y": (y2_settled, as_of_2), "5Y": (y5_settled, as_of_5),
-                   "10Y": (y10_settled, as_of_10), "30Y": (y30_settled, as_of_30)}
-        data["rates"] = dict(Y=Y, C=C, settled=settled, slope_10s2s=slope_10s2s,
-                             slope_30s10s=slope_30s10s, trend_10s2s=trend_10s2s)
-        for t, v in Y.items():
-            if v is not None and not v.empty:
-                last_bar[t + " yield"] = v.index[-1].normalize()
-        if slope_10s2s < 0:
-            flag(red_flags, f"2s10s curve is inverted ({slope_10s2s:.0f} bps).", 3.5)
-            flagged["rates"] = True
-        if trend_10s2s:
-            notes.append(f"the 2s10s curve is {trend_10s2s} ({slope_10s2s:.0f} bps)")
+    data["rates"] = dict(Y=Y, C=C, settled=settled, slope_10s2s=slope_10s2s,
+                         slope_30s10s=slope_30s10s, trend_10s2s=trend_10s2s,
+                         fred_status=fred_status)
+    for t, v in Y.items():
+        last_bar[t + " yield"] = v.index[-1].normalize()
+    if slope_10s2s is not None and slope_10s2s < 0:
+        flag(red_flags, f"2s10s curve is inverted ({slope_10s2s:.0f} bps).", 3.5)
+        flagged["rates"] = True
+    if trend_10s2s:
+        notes.append(f"the 2s10s curve is {trend_10s2s} ({slope_10s2s:.0f} bps)")
 
-        # Level flags now describe the live yield, so they agree with the boxes.
-        rate_rows = [{"name": t, "level": level_status(Y[t]),
-                      "chg_1d": C[t]["chg_1d"], "sigma": C[t]["sigma"], "unit": " bps"}
-                     for t in ("2Y", "5Y", "10Y", "30Y") if Y.get(t) is not None]
-        collect_level_notes(rate_rows, "rates", flagged, red_flags, big_picture)
+    rate_rows = [{"name": t, "level": level_status(Y[t]), "chg_1d": C[t]["chg_1d"],
+                  "sigma": C[t]["sigma"], "unit": " bps"}
+                 for t in ("2Y", "5Y", "10Y", "30Y") if t in Y]
+    collect_level_notes(rate_rows, "rates", flagged, red_flags, big_picture)
 
 # --- Index futures ---
 fut_hist = {}
@@ -1463,7 +1496,8 @@ with left:
         if "rates" in data:
             r = data["rates"]
             Y, C, settled = r["Y"], r["C"], r["settled"]
-            for col, tenor in zip(st.columns(4), ["2Y", "5Y", "10Y", "30Y"]):
+            tenors = [t for t in ("2Y", "5Y", "10Y", "30Y") if t in Y]
+            for col, tenor in zip(st.columns(len(tenors)), tenors):
                 lv = live_yield.get(tenor, {})
                 s_series, s_as_of = settled.get(tenor, (None, None))
                 s_val = float(s_series.iloc[-1]) if s_series is not None and not s_series.empty else None
@@ -1473,25 +1507,32 @@ with left:
                                                  s_val, s_as_of, lv.get("estimated", False)),
                                 unsafe_allow_html=True)
 
+            curve = []
+            if r["slope_10s2s"] is not None:
+                curve.append(f"10s2s: <b>{r['slope_10s2s']:.0f} bps</b> ({r['trend_10s2s'] or '—'})")
+            if r["slope_30s10s"] is not None:
+                curve.append(f"30s10s: <b>{r['slope_30s10s']:.0f} bps</b>")
+            lines = [" &nbsp;·&nbsp; ".join(curve)] if curve else []
+            lines.append("Levels, changes and 52-week flags all run on the live quotes "
+                         "(^FVX/^TNX/^TYX, ~15 min delay).")
+            if "2Y" in Y:
+                lines.append(f"The 2Y has no live index, so it is carried forward on the 5Y's "
+                             f"move (β={TWO_YEAR_BETA_ON_5Y}, typical error "
+                             f"±{TWO_YEAR_EST_ERR_BPS:.1f} bps).")
+            if r.get("fred_status") != "ok":
+                lines.append(FRED_STATUS_TEXT.get(r["fred_status"], "FRED is unavailable.")
+                             + " The tenors above are unaffected.")
             st.markdown(f"<div class='small-caption' style='margin-top:10px;'>"
-                        f"10s2s: <b>{r['slope_10s2s']:.0f} bps</b> ({r['trend_10s2s'] or '—'}) "
-                        f"&nbsp;·&nbsp; 30s10s: <b>{r['slope_30s10s']:.0f} bps</b><br>"
-                        f"Levels, changes and 52-week flags all run on the live quotes "
-                        f"(^FVX/^TNX/^TYX, ~15 min delay), not on FRED's settle. The 2Y has no "
-                        f"live index, so it is carried forward on the 5Y's move "
-                        f"(β={TWO_YEAR_BETA_ON_5Y}, typical error ±{TWO_YEAR_EST_ERR_BPS:.1f} bps).</div>",
-                        unsafe_allow_html=True)
+                        f"{'<br>'.join(lines)}</div>", unsafe_allow_html=True)
             st.write("")
-            chart_series = {t: Y[t].tail(66) for t in ("2Y", "5Y", "10Y", "30Y")
-                            if Y.get(t) is not None}
-            st.plotly_chart(multi_level_chart(chart_series, PALETTE, ticksuffix="%"),
-                             width="stretch", config={"displayModeBar": False})
+            st.plotly_chart(multi_level_chart({t: Y[t].tail(66) for t in tenors},
+                                              PALETTE, ticksuffix="%"),
+                            width="stretch", config={"displayModeBar": False})
         else:
-            if FRED_API_KEY:
-                st.error("FRED request failed — the key may be expired or rate-limited. "
-                         "Everything else on this page is unaffected.")
-            else:
-                st.warning("Add FRED_API_KEY in Secrets to enable this section.")
+            # Reached only when the live quotes are unavailable too, since the
+            # Yahoo tenors no longer depend on FRED.
+            st.error("Live yield quotes are unavailable, so this section cannot be drawn. "
+                     "Everything else on this page is unaffected.")
 
     with card("Oil & Metals", flagged["commodities"]):
         if "commodities" in data:
