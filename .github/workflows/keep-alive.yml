@@ -37,7 +37,10 @@ concurrency:
 
 jobs:
   ping:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: that label is moving to Ubuntu 26.04, where
+    # Playwright 1.56 refuses to install Chromium ("does not support chromium on
+    # ubuntu26.04-x64"), so a run landing there fails before it touches the app.
+    runs-on: ubuntu-24.04
     # A cold boot after hibernation can take several minutes; the script allows
     # up to 8 for it on top of the session check.
     timeout-minutes: 20
