@@ -524,35 +524,53 @@ def confirm_roll(front: pd.Series, ticker: str):
     generation, so the adjustment fired on a cold start and silently vanished
     as the entries expired apart. Today's contract is the NEAREST one instead,
     which a calendar spread wins by orders of magnitude over staleness.
+
+    Every contract is read BY DATE, never by row position. An expiring
+    contract often stops printing before the continuous series leaves it: on
+    the 2026-12-02 wheat roll ZWZ26 had no bar at all that day, so its
+    "second-to-last row" was two sessions back, nothing matched, and the 30c
+    Dec/Mar spread went through as a +5.40% day. Dating every lookup also lets
+    this settle any recent bar, not just the newest — pass `front` truncated
+    to end on the bar in question.
     """
     roots = FUTURES_ROOTS.get(ticker)
     if roots is None or len(front) < 2:
         return None
     root, exchange = roots
+    day, prev_day = front.index[-1].normalize(), front.index[-2].normalize()
     today_v, prev_v = float(front.iloc[-1]), float(front.iloc[-2])
 
-    held = None
-    quotes = []
+    def close_on(c, d):
+        m = c[c.index.normalize() == d]
+        return float(m.iloc[-1]) if len(m) else None
+
+    held = None      # (symbol, close on prev_day, close on day or None)
+    quotes = []      # contracts that printed on BOTH days
     for sym in contract_symbols(root, exchange):
         c, _ = fetch_yf_history(sym, period="1mo")
-        if c is None or len(c) < 2:
+        if c is None or c.empty:
             continue
-        quotes.append((sym, c))
-        if abs(float(c.iloc[-2]) - prev_v) <= SETTLED_MATCH_TOL * max(abs(prev_v), 1.0):
-            held = (sym, c)
+        p, t = close_on(c, prev_day), close_on(c, day)
+        if p is not None and abs(p - prev_v) <= SETTLED_MATCH_TOL * max(abs(prev_v), 1.0):
+            held = (sym, p, t)
+        if p is not None and t is not None:
+            quotes.append((sym, p, t))
     if held is None or not quotes:
         return None
 
-    nearest = min(quotes, key=lambda q: abs(float(q[1].iloc[-1]) - today_v))
+    nearest = min(quotes, key=lambda q: abs(q[2] - today_v))
     if nearest[0] == held[0]:
         return None
 
     # The held contract has to be clearly further from today's value than the
     # nearest is, not further by a tick, or two adjacent deliveries trading a
-    # few cents apart could be told apart by staleness alone.
-    d_near = abs(float(nearest[1].iloc[-1]) - today_v)
-    d_held = abs(float(held[1].iloc[-1]) - today_v)
-    if d_held < ROLL_NEAREST_RATIO * d_near:
+    # few cents apart could be told apart by staleness alone. A held contract
+    # with no print on the day is measured by its last settle, which still
+    # sits a full calendar spread away.
+    d_near = abs(nearest[2] - today_v)
+    held_now = held[2] if held[2] is not None else held[1]
+    d_held = abs(held_now - today_v)
+    if d_held == 0 or d_held < ROLL_NEAREST_RATIO * d_near:
         return None
 
     # The INCOMING contract's own move, not the outgoing one's. The contract
@@ -560,8 +578,7 @@ def confirm_roll(front: pd.Series, ticker: str):
     # 2026-09-22 crude roll it printed -0.6% against -3.2% for the incoming
     # front month, with USO at -3.4% and Brent at -1.9%. The incoming contract
     # is both the current front month and the more representative print.
-    nc = nearest[1]
-    return (float(nc.iloc[-1]) / float(nc.iloc[-2]) - 1) * 100
+    return (nearest[2] / nearest[1] - 1) * 100
 
 
 def backadjust_proxy_rolls(fut: pd.Series, proxy: pd.Series, ticker: str):
@@ -590,19 +607,27 @@ def backadjust_proxy_rolls(fut: pd.Series, proxy: pd.Series, ticker: str):
         if before and abs(after / before - 1) * 100 > ROLL_PERSIST_STEP_PCT:
             rolls.iloc[i] = True
 
-    # The newest bar: only the contracts can settle it.
+    # The newest bars have no full "after" window for the persistence test, so
+    # only the contracts can settle them. All of them, not just today's: a
+    # roll settled only while it is the newest bar is back in the series the
+    # next morning, and sits inside the 1W change for the following week.
     live_roll_return = None
-    if div.iloc[-1] > ROLL_PROXY_DIVERGENCE_PP:
-        live_roll_return = confirm_roll(j["f"], ticker)
-        if live_roll_return is not None:
-            rolls.iloc[-1] = True
-            rets.iloc[-1] = live_roll_return / 100
+    contract_rets = {}
+    for i in range(max(1, len(j) - w), len(j)):
+        if div.iloc[i] <= ROLL_PROXY_DIVERGENCE_PP:
+            continue
+        r = confirm_roll(j["f"].iloc[:i + 1], ticker)
+        if r is not None:
+            rolls.iloc[i] = True
+            contract_rets[i] = r / 100
+            if i == len(j) - 1:
+                live_roll_return = r
 
     if not rolls.any():
         return fut, 0, None
     adj = rets.where(~rolls, j["p"].pct_change())
-    if live_roll_return is not None:
-        adj.iloc[-1] = live_roll_return / 100      # the held contract's own move
+    for i, r in contract_rets.items():
+        adj.iloc[i] = r                            # the incoming contract's own move
     adj = adj.fillna(0)
     growth = (1 + adj).cumprod()
     rebuilt = growth / growth.iloc[-1] * float(j["f"].iloc[-1])
