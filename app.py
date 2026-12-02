@@ -16,6 +16,7 @@ Change history lives in git, not in this docstring.
 import datetime as dt
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pandas as pd
@@ -127,6 +128,16 @@ SETTLED_MATCH_TOL = 1e-6
 # today's value than the nearest is, so two closely spaced delivery months are
 # never separated by quote staleness alone.
 ROLL_NEAREST_RATIO = 3.0
+
+# Recent bars are settled against the individual contracts on EVERY bar, not
+# only where the futures diverge from the proxy ETF. The proxy gate missed
+# every roll whose calendar spread was small: over Nov 2026 gold showed +0.72%
+# for a -0.07% day, soybeans -1.13% for -0.20%, crude -4.54% for -3.88%.
+# 22 bars covers the 1M column (21 sessions) plus the bar it is measured from.
+ROLL_CONTRACT_BARS = 22
+# Delivery months fetched per root: last month through five ahead, so the
+# outgoing contract of a roll in the last few weeks is still available.
+CONTRACT_MONTHS = 7
 
 MONTH_CODES = "FGHJKMNQUVXZ"
 FUTURES_ROOTS = {"CL=F": ("CL", "NYM"), "GC=F": ("GC", "CMX"), "SI=F": ("SI", "CMX"),
@@ -351,6 +362,39 @@ def fetch_yf_history(ticker: str, period: str = "1y", retries: int = 3, adjusted
     return None, None
 
 
+@st.cache_data(ttl=1200, show_spinner=False)
+def fetch_contract_closes(root: str, exchange: str, start: dt.date):
+    """Daily closes for the listed delivery months of one futures root.
+
+    Fetched in parallel: every commodity's roll check reads its contracts on
+    every load, and seven roots x seven months fetched one after another took
+    12 s on a cold start. Only yfinance runs in the worker threads — no
+    Streamlit calls, which need the script's own thread.
+
+    `start` reaches a month back so a contract that was rolled out of in the
+    last few weeks is still here to be matched; once Yahoo delists an expired
+    month it simply returns nothing and is skipped.
+    """
+    def one(sym):
+        for attempt in range(2):
+            try:
+                h = _clean_history(yf.Ticker(sym).history(period="1mo", interval="1d"))
+                if h is not None and not h.empty:
+                    c = h["Close"].dropna()
+                    return c if not c.empty else None
+                return None
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.5)
+        return None
+
+    syms = contract_symbols(root, exchange, count=CONTRACT_MONTHS, start=start)
+    # Four at a time: fast enough, and gentle on Yahoo's rate limit (HTTP 429).
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        closes = list(pool.map(one, syms))
+    return [(s, c) for s, c in zip(syms, closes) if c is not None]
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_intraday_quote(ticker: str):
     try:
@@ -507,7 +551,7 @@ def contract_symbols(root, exchange, count=6, start=None):
     return out
 
 
-def confirm_roll(front: pd.Series, ticker: str):
+def confirm_roll(front: pd.Series, ticker: str, live: bool = True):
     """Did the continuous series change contract on its most recent bar?
 
     Definitive where the proxy test is not: if the last two closes belong to
@@ -515,15 +559,32 @@ def confirm_roll(front: pd.Series, ticker: str):
     spread, not a price change. Returns the incoming contract's own return,
     which is the current front month and the live market for that session.
 
-    The held contract is identified on yesterday's close, which is settled and
-    therefore matches exactly. Today's value cannot be matched the same way:
-    the continuous series and each contract arrive through fetch_yf_history's
-    20-minute cache on independent clocks, so two live quotes for the SAME
-    instrument differ by whatever the market did between the two fills. An
-    equality test there only holds while every fetch sits in one cache
-    generation, so the adjustment fired on a cold start and silently vanished
-    as the entries expired apart. Today's contract is the NEAREST one instead,
-    which a calendar spread wins by orders of magnitude over staleness.
+    The test asks one question of the contract the series is on TODAY: was
+    the series also on it yesterday? Today's contract is the one nearest
+    today's value. If that contract's own close yesterday equals the series'
+    close yesterday, nothing changed; if it is clearly away from it, the
+    series was on a different month yesterday and the step between the two
+    closes is a calendar spread.
+
+    It never needs to find yesterday's contract. An earlier version did, by
+    matching yesterday's close against the listed months, and so missed every
+    roll that happens after the outgoing month expires and Yahoo delists it —
+    crude on 2026-11-23 (-4.54% shown, -3.88% real) and soybeans on
+    2026-11-16 (-1.13% shown, -0.20% real) both went through that way.
+
+    Today's contract is the NEAREST one rather than an exact match: the
+    continuous series and each contract arrive through separate 20-minute
+    caches on independent clocks, so two live quotes for the SAME instrument
+    differ by whatever the market did between the two fills. An equality test
+    only held while every fetch sat in one cache generation.
+
+    Past bars (`live=False`) are settled, so the contract the series is on
+    matches it EXACTLY, and nothing less is accepted. Nearest-only matching
+    there invents rolls: on 2026-11-12 soybeans sat on ZSX26, which Yahoo has
+    since delisted, a listed month happened to trade a couple of cents away,
+    and re-evaluating that bar turned a -0.16% day into -1.05%. A past bar
+    whose contract is no longer listed cannot be settled here and is left to
+    the persistence test.
 
     Every contract is read BY DATE, never by row position. An expiring
     contract often stops printing before the continuous series leaves it: on
@@ -544,33 +605,30 @@ def confirm_roll(front: pd.Series, ticker: str):
         m = c[c.index.normalize() == d]
         return float(m.iloc[-1]) if len(m) else None
 
-    held = None      # (symbol, close on prev_day, close on day or None)
-    quotes = []      # contracts that printed on BOTH days
-    for sym in contract_symbols(root, exchange):
-        c, _ = fetch_yf_history(sym, period="1mo")
-        if c is None or c.empty:
-            continue
+    start = (dt.date.today() - dt.timedelta(days=31)).replace(day=1)
+    quotes = []      # (symbol, close on prev_day, close on day), printed on BOTH days
+    for sym, c in fetch_contract_closes(root, exchange, start):
         p, t = close_on(c, prev_day), close_on(c, day)
-        if p is not None and abs(p - prev_v) <= SETTLED_MATCH_TOL * max(abs(prev_v), 1.0):
-            held = (sym, p, t)
         if p is not None and t is not None:
             quotes.append((sym, p, t))
-    if held is None or not quotes:
+    if not quotes:
         return None
 
     nearest = min(quotes, key=lambda q: abs(q[2] - today_v))
-    if nearest[0] == held[0]:
-        return None
+    d_near = abs(nearest[2] - today_v)      # 0 on a settled bar; staleness on a live one
+    d_prev = abs(nearest[1] - prev_v)       # 0 if the series was on it yesterday too
 
-    # The held contract has to be clearly further from today's value than the
-    # nearest is, not further by a tick, or two adjacent deliveries trading a
-    # few cents apart could be told apart by staleness alone. A held contract
-    # with no print on the day is measured by its last settle, which still
-    # sits a full calendar spread away.
-    d_near = abs(nearest[2] - today_v)
-    held_now = held[2] if held[2] is not None else held[1]
-    d_held = abs(held_now - today_v)
-    if d_held == 0 or d_held < ROLL_NEAREST_RATIO * d_near:
+    # A settled bar must sit exactly on a listed contract, or the contract it
+    # is really on is not in the list and nothing can be concluded.
+    if not live and d_near > SETTLED_MATCH_TOL * max(abs(today_v), 1.0):
+        return None
+    # Yesterday is settled on both sides, so staying on the same contract
+    # matches to float precision. Leaving it has to stand clearly above
+    # today's staleness, or two adjacent months trading a few cents apart
+    # could be told apart by cache timing alone.
+    if d_prev <= SETTLED_MATCH_TOL * max(abs(prev_v), 1.0):
+        return None
+    if d_prev < ROLL_NEAREST_RATIO * d_near:
         return None
 
     # The INCOMING contract's own move, not the outgoing one's. The contract
@@ -584,10 +642,11 @@ def confirm_roll(front: pd.Series, ticker: str):
 def backadjust_proxy_rolls(fut: pd.Series, proxy: pd.Series, ticker: str):
     """Remove contract-roll steps from a commodity or grain series.
 
-    History is judged by persistence — a roll leaves a permanent step in the
-    futures/proxy ratio, tracking noise reverts within days. The most recent
-    bars have no "after" window to test, so the latest one is settled against
-    the contracts themselves and the rest are left alone rather than guessed.
+    The last ROLL_CONTRACT_BARS bars — everything the 1D/1W/1M columns read —
+    are settled against the individual contracts, which is exact. Older
+    history, and any recent bar whose contracts Yahoo no longer lists, is
+    judged by persistence: a roll leaves a permanent step in the
+    futures/proxy ratio, where tracking noise reverts within days.
     """
     if fut is None or proxy is None or fut.empty or proxy.empty:
         return fut, 0, None
@@ -607,16 +666,19 @@ def backadjust_proxy_rolls(fut: pd.Series, proxy: pd.Series, ticker: str):
         if before and abs(after / before - 1) * 100 > ROLL_PERSIST_STEP_PCT:
             rolls.iloc[i] = True
 
-    # The newest bars have no full "after" window for the persistence test, so
-    # only the contracts can settle them. All of them, not just today's: a
-    # roll settled only while it is the newest bar is back in the series the
-    # next morning, and sits inside the 1W change for the following week.
+    # Recent bars are settled by the contracts themselves, which is definitive
+    # where the persistence test is a statistical guess — and the newest bars
+    # have no "after" window for that test at all. Every bar in the window is
+    # checked, with no proxy-divergence gate: a gate only lets through the
+    # rolls with a big calendar spread (see ROLL_CONTRACT_BARS). The window
+    # covers the whole 1M column, so a roll is gone from 1D, 1W and 1M alike
+    # rather than reappearing the next morning. A bar the contracts cannot
+    # settle (an expired month Yahoo has delisted) keeps whatever the
+    # persistence test decided.
     live_roll_return = None
     contract_rets = {}
-    for i in range(max(1, len(j) - w), len(j)):
-        if div.iloc[i] <= ROLL_PROXY_DIVERGENCE_PP:
-            continue
-        r = confirm_roll(j["f"].iloc[:i + 1], ticker)
+    for i in range(max(1, len(j) - ROLL_CONTRACT_BARS), len(j)):
+        r = confirm_roll(j["f"].iloc[:i + 1], ticker, live=(i == len(j) - 1))
         if r is not None:
             rolls.iloc[i] = True
             contract_rets[i] = r / 100
